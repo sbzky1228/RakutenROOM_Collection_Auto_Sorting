@@ -1,0 +1,5 @@
+# 開発・テスト用のパッケージ（プログラムの実行には不要）
+# インストール: pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8.0
+pyflakes>=3.2

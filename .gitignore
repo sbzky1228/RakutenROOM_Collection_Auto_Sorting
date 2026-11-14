@@ -1,0 +1,21 @@
+# --- 秘密の値 ---
+.env
+*.env
+*.key
+*.pem
+*service_account*.json
+
+# --- 実行時に作られるもの ---
+logs/
+reports/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# --- エディタ ---
+.vscode/
+.idea/
