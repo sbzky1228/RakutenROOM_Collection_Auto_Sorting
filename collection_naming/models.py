@@ -31,6 +31,7 @@ class Rule:
     source: str = 'claude'   # claude / manual / seed
     created_at: str = ''
     note: str = ''
+    row_number: int = 0      # 「仕分けルール」タブ上の行番号（まだシートにないルールは 0）
 
 
 @dataclass(frozen=True)

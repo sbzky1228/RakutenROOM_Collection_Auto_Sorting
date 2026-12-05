@@ -8,7 +8,9 @@ from collection_naming.models import Decision
 def normalize(name: str) -> str:
     """全角半角の統一、空白・記号の除去、小文字化をした比較用の名前"""
     text = unicodedata.normalize('NFKC', name or '').lower()
-    return ''.join(ch for ch in text if ch.isalnum())
+    key = ''.join(ch for ch in text if ch.isalnum())
+    # 記号だけの名前は、空白を除いただけの形で比べる（別々の名前が「空」として同じとみなされないように）
+    return key or ''.join(text.split())
 
 
 def unify(decisions: list[Decision], collections: list[str]) -> list[Decision]:

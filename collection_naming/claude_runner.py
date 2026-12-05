@@ -120,11 +120,22 @@ def build_prompt(rows: list[ItemRow], collections: dict[str, list[str]], setting
     )
 
 
+# 利用者が自分で設定する Claude Code の環境変数（親セッション用ではないので引き継ぐ）
+_USER_CLAUDE_ENV = {
+    'CLAUDE_CODE_GIT_BASH_PATH', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_SKIP_BEDROCK_AUTH', 'CLAUDE_CODE_SKIP_VERTEX_AUTH',
+}
+
+
 def _child_env() -> dict[str, str]:
-    """Claude Code のセッション内から起動されたとき、親セッション用の環境変数を引き継がない"""
+    """
+    Claude Code のセッション内から起動されたとき、親セッション用の環境変数を引き継がない
+    （タスクスケジューラからの実行では、これらはもともと設定されていない）
+    """
     return {
         key: value for key, value in os.environ.items()
-        if not (key == 'CLAUDECODE' or key.startswith(('CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_')))
+        if key in _USER_CLAUDE_ENV
+        or not (key == 'CLAUDECODE' or key.startswith(('CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_')))
     }
 
 
@@ -232,9 +243,11 @@ def judge(rows: list[ItemRow], collections: dict[str, list[str]], settings: Sett
         return JudgeResult(error=f'Claude Code の起動に失敗しました: {e}')
 
     results, error, unavailable = _extract_results(completed.stdout)
-    if results is None:
+    if results is None or completed.returncode != 0:
+        # 終了コードが0以外なら、出力が読めても採用しない（途中で失敗した結果の可能性がある）
         if completed.returncode != 0 and not unavailable:
             detail = (completed.stderr or '').strip()[:200]
-            error = f'{error}（終了コード {completed.returncode}{"、" + detail if detail else ""}）'
+            error = (f'{error or "異常終了しました"}'
+                     f'（終了コード {completed.returncode}{"、" + detail if detail else ""}）')
         return JudgeResult(error=error, unavailable=unavailable)
     return JudgeResult(decisions=_to_decisions(results, rows, settings.max_collection_name_length))

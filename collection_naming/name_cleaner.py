@@ -33,10 +33,10 @@ def clean(item_name: str) -> str:
     name = (item_name or '').strip()
     if name.startswith(_MARKET_PREFIX):
         name = name[len(_MARKET_PREFIX):].strip()
-
-    last_colon = name.rfind('：')
-    if last_colon > 0:
-        name = name[:last_colon].strip()
+        # 「：ショップ名」が付くのは楽天市場のページタイトルだけ。本の題名の「：」は残す
+        last_colon = name.rfind('：')
+        if last_colon > 0:
+            name = name[:last_colon].strip()
 
     for prefix in _STORE_PREFIXES:
         if name.startswith(prefix):
@@ -60,3 +60,19 @@ def series_key(clean_name: str) -> str | None:
             key = pattern.sub('', name).strip()
             return key or None
     return None
+
+
+def is_book(item_name: str) -> bool:
+    """楽天ブックス・楽天Koboの本か（ページタイトルの先頭で判断する）"""
+    name = (item_name or '').strip()
+    if name.startswith(_MARKET_PREFIX):
+        name = name[len(_MARKET_PREFIX):].strip()
+    return name.startswith(_STORE_PREFIXES)
+
+
+def book_series_key(item_name: str) -> str | None:
+    """
+    本のシリーズ名。本以外は None
+    （「スニーカー 25」「Tシャツ 160」のようなサイズの数字を巻数と取り違えないよう、本に限る）
+    """
+    return series_key(clean(item_name)) if is_book(item_name) else None

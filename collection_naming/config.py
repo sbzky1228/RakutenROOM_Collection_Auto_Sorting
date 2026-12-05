@@ -84,6 +84,12 @@ def load_settings(base_dir: Path = BASE_DIR) -> Settings:
                 value = [str(v) for v in value]
             setattr(settings, name, value)
 
+    return apply_env(settings)
+
+
+def apply_env(settings: Settings) -> Settings:
+    """.env の値を設定に入れる（config.yaml が読めないときも、失敗を通知できるよう単独で呼べる）"""
+    base_dir = settings.base_dir
     load_dotenv(base_dir / '.env')
     settings.spreadsheet_id = os.getenv('SPREADSHEET_ID', '').strip()
     settings.line_channel_access_token = os.getenv('LINE_CHANNEL_ACCESS_TOKEN', '').strip()

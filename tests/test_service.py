@@ -1,6 +1,7 @@
 """シートの読み書きと処理全体のテスト（設計書 4.10 の T-16〜T-19、T-24、T-28）"""
 import copy
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,8 +86,9 @@ def test_t16_cell_filled_by_human_just_before_write_is_not_overwritten(settings,
 
     written, skipped = repo.write_collection_names(decisions)
     assert [d.row_number for d in written] == [7]
-    assert [(d.row_number, reason[:6]) for d, reason in skipped] == [(9, '行がずれてい'), (6, '書き込み直前')] or \
-        sorted(d.row_number for d, _ in skipped) == [6, 9]
+    reasons = {d.row_number: reason for d, reason in skipped}
+    assert sorted(reasons) == [6, 9]
+    assert reasons[6].startswith('書き込み直前') and reasons[9].startswith('行がずれている')
     names = collection_names(fake)
     assert (names[6], names[7], names[9]) == ('人が先に書いた名前', KITCHEN, '')
 
@@ -262,3 +264,120 @@ def test_second_instance_exits_without_running(settings, monkeypatch):
     assert name_collections.acquire_lock(lock)
     assert name_collections.main([]) == 0
     assert lock.exists()
+
+
+# ------------------------------------------------------------
+# レビューでの指摘への対応
+# ------------------------------------------------------------
+def test_formula_cell_is_not_overwritten(settings, fake):
+    repo = SheetsRepo(fake, settings)
+    row = repo.load_rows()[5]   # 行7（表示は空欄）
+    fake.formulas[('リスト', 7, 5)] = '=IF(A7="","",A7)'
+    written, skipped = repo.write_collection_names(
+        [Decision(row.item_code, 7, KITCHEN, 'rule', None, False, 1.0, '')])
+    assert written == [] and skipped[0][1].startswith('書き込み直前') and fake.writes == []
+
+
+def test_rules_without_id_are_disabled_on_their_own_row(settings, fake):
+    fake.tabs['仕分けルール'] = [
+        RULE_HEADER,
+        ['', 'keyword', 'トング', KITCHEN, 'manual', 'TRUE', '', 'keep me'],
+        ['', 'item_code', 'shop:turner', PAN, 'manual', 'TRUE', '', ''],   # 「リスト」と矛盾する
+    ]
+    summary = run(settings, fake)
+    assert [r.key for r in summary.disabled_rules] == ['shop:turner']
+    rules_tab = fake.tabs['仕分けルール']
+    assert rules_tab[1][5:8] == ['TRUE', '', 'keep me']
+    assert rules_tab[2][5] == 'FALSE' and '自動無効化' in rules_tab[2][7]
+
+
+def test_disable_is_skipped_when_rules_tab_was_reordered(settings, fake):
+    fake.tabs['リスト'][1][5] = PAN   # R0001（shop:turner → KITCHEN）と矛盾させる
+    repo = SheetsRepo(fake, settings)
+    rules = repo.load_rules(create_if_missing=False)
+    tab = fake.tabs['仕分けルール']
+    tab[1], tab[2] = tab[2], tab[1]   # 読み込み後に人が並べ替えた
+    from collection_naming import rule_validator
+    _, disabled = rule_validator.disable_conflicts(rules, repo.load_rows())
+    repo.disable_rules(disabled)
+    assert fake.writes == [] and tab[1][5] == 'TRUE' and tab[2][5] == 'TRUE'
+
+
+def test_unreadable_rule_rows_count_for_rule_ids(settings, fake):
+    fake.tabs['仕分けルール'] = [
+        RULE_HEADER,
+        ['R0050', 'Keyword', 'アイマスク', NEW_NAME, 'manual', 'yes', '', ''],   # 大文字・yes も読める
+        ['R0051', 'unknown', 'x', KITCHEN, 'manual', 'TRUE', '', ''],             # 種類が不明
+        ['R0052', 'keyword', 'ナベ', PAN, 'manual', 'たぶん', '', ''],            # enabled が読めない
+    ]
+    repo = SheetsRepo(fake, settings)
+    rules = repo.load_rules(create_if_missing=False)
+    assert [(r.rule_type, r.enabled) for r in rules] == [('keyword', True), ('unknown', False), ('keyword', False)]
+    summary = run(settings, fake)
+    assert summary.added_rules and min(int(r.rule_id[1:]) for r in summary.added_rules) == 53
+    assert next(d for d in summary.decisions if d.row_number == 9).rule_id == 'R0050'
+
+
+def test_same_item_code_follows_existing_row(settings, fake):
+    fake.tabs['仕分けルール'] = [RULE_HEADER]
+    summary = run(settings, fake, judge=lambda rows, c, s: fake_judge([r for r in rows if r.item_code != 'shop:turner'], c, s))
+    decision = next(d for d in summary.decisions if d.row_number == 6)
+    assert (decision.collection_name, decision.method) == (KITCHEN, 'rule')
+
+
+def test_learn_failure_after_write_does_not_fail_run(settings, fake, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError('想定外')
+    monkeypatch.setattr(service.rule_validator, 'make_rules', broken)
+    summary = run(settings, fake)
+    assert summary.status == STATUS_SUCCESS and len(summary.written) == 5
+    assert any('ルールを登録できませんでした' in e for e in summary.errors)
+    assert len(fake.tabs['仕分けログ']) == 6
+
+
+def test_dry_run_with_conflicting_rule_writes_nothing(settings, fake):
+    fake.tabs['リスト'][1][5] = PAN
+    before = copy.deepcopy(fake.tabs)
+    summary = run(settings, fake, dry_run=True)
+    assert summary.disabled_rules and summary.added_rules
+    assert fake.writes == [] and fake.tabs == before
+
+
+def test_report_is_not_overwritten_in_same_minute(settings, fake):
+    from datetime import datetime
+    now = datetime(2026, 12, 6, 21, 0)
+    first = run(settings, fake, dry_run=True, now=now)
+    second = run(settings, fake, dry_run=True, now=now)
+    assert first.report_path == 'reports/20261206_2100.md' and second.report_path == 'reports/20261206_2100_2.md'
+
+
+def test_network_error_is_retried_but_append_is_not(settings, fake):
+    from google.auth.exceptions import TransportError
+    repo = SheetsRepo(fake, settings, sleep=lambda s: None)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise TransportError('DNS')
+        return {'ok': True}
+    assert repo._execute(lambda: SimpleNamespace(execute=flaky), 'テスト') == {'ok': True}
+
+    calls.clear()
+
+    def always_fail():
+        calls.append(1)
+        raise TransportError('DNS')
+    with pytest.raises(Exception, match='失敗'):
+        repo._execute(lambda: SimpleNamespace(execute=always_fail), '追記', retry=False)
+    assert len(calls) == 1
+
+
+def test_config_error_is_notified(settings, monkeypatch):
+    sent = Sent()
+    monkeypatch.setattr(name_collections, 'load_settings', lambda: (_ for _ in ()).throw(ValueError('型が違う')))
+    monkeypatch.setattr(name_collections, 'apply_env', lambda s: settings)
+    monkeypatch.setattr(name_collections, '_setup_logging', lambda logs_dir: None)
+    monkeypatch.setattr(name_collections.line_notifier, 'send', sent)
+    assert name_collections.main([]) == 1
+    assert '実行結果：失敗' in sent.messages[0] and '型が違う' in sent.messages[0]

@@ -20,7 +20,7 @@ _RANGE = re.compile(r"^'(.+?)'(?:!([A-Z]+)(\d+))?$")
 def make_row(row_number: int, item_code: str, item_name: str, collection: str = '', shop_code: str = '') -> ItemRow:
     clean = name_cleaner.clean(item_name)
     return ItemRow(row_number, shop_code or item_code.split(':')[0], item_code, item_name, clean,
-                   name_cleaner.series_key(clean), collection)
+                   name_cleaner.book_series_key(item_name), collection)
 
 
 def list_row(item_code: str, item_name: str, collection: str = '') -> list[str]:
@@ -54,6 +54,7 @@ class FakeSheets:
     def __init__(self, tabs: dict[str, list[list]]):
         self.tabs = {name: [list(row) for row in rows] for name, rows in tabs.items()}
         self.writes: list[tuple[str, str]] = []   # (操作, 範囲)
+        self.formulas: dict[tuple[str, int, int], str] = {}   # (タブ, 行, 列0始まり) → 数式（表示値は tabs 側）
 
     def spreadsheets(self):
         return self
@@ -75,11 +76,20 @@ class FakeSheets:
             rows[row - 1].append('')
         rows[row - 1][column] = value
 
-    def get(self, spreadsheetId, range=None, fields=None):
+    def get(self, spreadsheetId, range=None, fields=None, valueRenderOption='FORMATTED_VALUE'):
         if range is None:
             return _Request(lambda: {'sheets': [{'properties': {'title': name}} for name in self.tabs]})
         tab, _, _ = self._parse(range)
-        return _Request(lambda: {'values': [list(row) for row in self.tabs[tab]]} if self.tabs[tab] else {})
+
+        def action():
+            values = [list(row) for row in self.tabs[tab]]
+            if valueRenderOption == 'FORMULA':
+                for (formula_tab, row, column), formula in self.formulas.items():
+                    if formula_tab == tab and row <= len(values):
+                        values[row - 1] += [''] * (column + 1 - len(values[row - 1]))
+                        values[row - 1][column] = formula
+            return {'values': values} if values else {}
+        return _Request(action)
 
     def batchUpdate(self, spreadsheetId, body):
         def action():

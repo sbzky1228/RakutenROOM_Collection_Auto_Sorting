@@ -37,12 +37,22 @@ def _classify(summary: RunSummary, rows: list[ItemRow], rules: list[Rule], setti
     summary.targets, summary.excluded = target_filter.select(
         rows, settings.non_item_contains, settings.non_item_prefixes)
 
+    # 同じ商品が別の行ですでにコレクションに入っていれば、それに合わせる（同じ商品は必ず同じコレクション）
+    known: dict[str, set[str]] = {}
+    for row in rows:
+        if row.collection_name and row.item_code:
+            known.setdefault(row.item_code, set()).add(row.collection_name)
+
     decisions: list[Decision] = []
     pending: list[ItemRow] = []
     for row in summary.targets:
         if _is_furusato(row, settings):
             decisions.append(Decision(row.item_code, row.row_number, settings.furusato_collection,
                                       'furusato', None, False, 1.0, 'ふるさと納税の返礼品'))
+            continue
+        if len(known.get(row.item_code, ())) == 1:
+            decisions.append(Decision(row.item_code, row.row_number, next(iter(known[row.item_code])),
+                                      'rule', None, False, 1.0, '同じ商品コードの既存の行に合わせた'))
             continue
         decision = rule_engine.match(row, rules)
         if decision:
@@ -152,21 +162,25 @@ def _process(summary: RunSummary, settings: Settings, repo_factory, judge):
         logger.info('書き込み%d件、スキップ%d件', len(summary.written), len(skipped))
 
     # 5. learn（ふるさと納税と判定されたものはルールにしない）
-    furusato = name_normalizer.normalize(settings.furusato_collection)
-    learn_from = [d for d in summary.effective
-                  if d.method == 'claude' and name_normalizer.normalize(d.collection_name) != furusato]
-    summary.added_rules = rule_validator.make_rules(
-        learn_from, summary.rows_by_number, existing_rows, summary.effective, rules,
-        settings.keyword_stopwords, summary.run_at.strftime('%Y-%m-%d %H:%M:%S'))
-    if not dry_run:
-        try:
+    # 書き込みは済んでいるので、ここから先の失敗は記録だけして実行結果は変えない
+    try:
+        furusato = name_normalizer.normalize(settings.furusato_collection)
+        learn_from = [d for d in summary.effective
+                      if d.method == 'claude' and name_normalizer.normalize(d.collection_name) != furusato]
+        summary.added_rules = rule_validator.make_rules(
+            learn_from, summary.rows_by_number, existing_rows, summary.effective, rules,
+            settings.keyword_stopwords, summary.run_at.strftime('%Y-%m-%d %H:%M:%S'))
+        if not dry_run:
             repo.append_rules(summary.added_rules)
-        except Exception as e:
-            summary.errors.append(f'ルールを登録できませんでした: {e}')
-            summary.added_rules = []
+    except Exception as e:
+        logger.exception('ルールを登録できませんでした')
+        summary.errors.append(f'ルールを登録できませんでした: {e}')
+        summary.added_rules = []
+    if not dry_run:
         try:
             repo.append_logs(_log_records(summary))
         except Exception as e:
+            logger.exception('実行ログをシートに残せませんでした')
             summary.errors.append(f'実行ログをシートに残せませんでした: {e}')
 
 
@@ -204,7 +218,7 @@ def run(settings: Settings, repo_factory, *, dry_run: bool = False, notify: bool
 
     will_notify = notify and settings.line_notify_enabled
     try:
-        summary.report_path = report_writer.relative_path(summary)
+        report_writer.assign_path(summary, settings.base_dir)
         report_writer.write(summary, settings.base_dir, settings.review_confidence)
     except Exception as e:
         logger.exception('レポートを出力できませんでした')

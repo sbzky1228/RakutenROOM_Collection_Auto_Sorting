@@ -371,3 +371,36 @@ def test_send_succeeds_and_requires_settings(settings):
     settings.line_user_id = ''
     ok, error = line_notifier.send('本文', settings, post=lambda *a, **k: pytest.fail('送ってはいけない'))
     assert not ok and 'LINE_USER_ID' in error
+
+
+# ------------------------------------------------------------
+# レビューでの指摘への対応
+# ------------------------------------------------------------
+def test_clean_keeps_colon_in_book_title():
+    assert name_cleaner.clean('楽天ブックス: 転生したらスライムだった件：外伝 3 - 著者 - 978') == '転生したらスライムだった件：外伝 3 - 著者 - 978'
+    assert name_cleaner.book_series_key('楽天ブックス: 転生したらスライムだった件：外伝 3 - 著者 - 978') == '転生したらスライムだった件:外伝'
+
+
+@pytest.mark.parametrize('name', ['【楽天市場】スニーカー 25：靴の店', '【楽天市場】Tシャツ キッズ 160：服の店',
+                                  '【楽天市場】洗剤 詰め替え (400)：店', '【楽天市場】iPhoneケース iPhone 15：店'])
+def test_series_key_is_only_for_books(name):
+    assert name_cleaner.book_series_key(name) is None
+
+
+def test_symbol_only_names_are_not_merged():
+    assert name_normalizer.normalize('！！') != name_normalizer.normalize('？？')
+
+
+def test_nonzero_exit_code_is_failure_even_with_valid_output(claude_settings):
+    rows = [make_row(2, 'shop:a', '【楽天市場】ターナー：店')]
+    result = claude_runner.judge(rows, {}, claude_settings, run=_fake_run(_output([_result('shop:a', KITCHEN)]), returncode=1))
+    assert result.decisions == [] and '終了コード 1' in result.error
+
+
+def test_child_env_keeps_user_settings(monkeypatch):
+    monkeypatch.setenv('CLAUDECODE', '1')
+    monkeypatch.setenv('CLAUDE_CODE_ENTRYPOINT', 'sdk')
+    monkeypatch.setenv('CLAUDE_CODE_GIT_BASH_PATH', r'C:\Git\bin\bash.exe')
+    env = claude_runner._child_env()
+    assert 'CLAUDECODE' not in env and 'CLAUDE_CODE_ENTRYPOINT' not in env
+    assert env['CLAUDE_CODE_GIT_BASH_PATH'] == r'C:\Git\bin\bash.exe'

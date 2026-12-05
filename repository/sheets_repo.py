@@ -5,8 +5,11 @@
 - 「仕分けルール」「仕分けログ」タブは、このプログラムが追加・管理する
 - 列は見出し名で探す（並び順が変わっても動く）
 """
+import logging
 import time
 
+import httplib2
+from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -23,6 +26,11 @@ LOG_HEADER = ['run_at', 'item_code', 'clean_name', 'collection_name', 'method', 
 RULE_TYPES = ('item_code', 'series', 'keyword')
 RETRY_STATUS = (429, 500, 502, 503, 504)
 RETRY_WAITS_SEC = (5, 15, 45)
+# 通信の一時的な失敗（スリープ復帰直後の名前解決の失敗など）
+NETWORK_ERRORS = (OSError, httplib2.HttpLib2Error, TransportError)
+_ENABLED_TRUE = {'TRUE', '1', 'YES', 'Y', 'ON', '有効', '○', '✓'}
+_ENABLED_FALSE = {'FALSE', '0', 'NO', 'N', 'OFF', '無効', '×', ''}
+logger = logging.getLogger('collection_naming')
 
 
 class SheetsError(Exception):
@@ -49,6 +57,16 @@ def _cell(row: list, index: int | None) -> str:
     return str(row[index])
 
 
+def parse_enabled(text: str) -> bool | None:
+    """enabled 列の値を読む。TRUE/FALSE のどちらとも読めなければ None"""
+    value = str(text).strip().upper()
+    if value in _ENABLED_TRUE:
+        return True
+    if value in _ENABLED_FALSE:
+        return False
+    return None
+
+
 def _bool_text(value: bool) -> str:
     return 'TRUE' if value else 'FALSE'
 
@@ -63,7 +81,6 @@ class SheetsRepo:
         self._sleep = sleep
         self._list_col: dict[str, int] = {}       # 「リスト」の見出し名 → 列番号
         self._rule_header: list[str] = []         # 「仕分けルール」の見出し（シート上の並び）
-        self._rule_rows: dict[str, int] = {}      # rule_id → 行番号
 
     @classmethod
     def connect(cls, settings: Settings) -> 'SheetsRepo':
@@ -80,25 +97,32 @@ class SheetsRepo:
     # ------------------------------------------------------------
     # 共通
     # ------------------------------------------------------------
-    def _execute(self, request_factory, action: str):
-        """APIを呼ぶ。一時的なエラーとクォータ超過は、待って3回まで再試行する"""
-        for wait in (*RETRY_WAITS_SEC, None):
+    def _execute(self, request_factory, action: str, retry: bool = True):
+        """
+        APIを呼ぶ。一時的なエラー・クォータ超過・通信の失敗は、待って3回まで再試行する
+        retry=False は、失敗に見えてもサーバー側で反映済みのことがある追記用（再試行で二重に追記しない）
+        """
+        for wait in (*(RETRY_WAITS_SEC if retry else ()), None):
             try:
                 return request_factory().execute()
             except HttpError as e:
                 if e.resp.status not in RETRY_STATUS or wait is None:
                     raise SheetsError(f'{action}に失敗しました: {e}') from e
-            except OSError as e:
+            except NETWORK_ERRORS as e:
                 if wait is None:
-                    raise SheetsError(f'{action}に失敗しました: {e}') from e
+                    raise SheetsError(f'{action}に失敗しました: {type(e).__name__}: {e}') from e
+            logger.warning('%sが一時的に失敗したため、%d秒後に再試行します', action, wait)
             self._sleep(wait)
 
     def _values(self):
         return self.service.spreadsheets().values()
 
-    def _get_values(self, tab: str) -> list[list]:
+    def _get_values(self, tab: str, formulas: bool = False) -> list[list]:
+        """タブの値を読む。formulas=True なら、数式のセルは表示値ではなく数式そのものを返す"""
+        render = 'FORMULA' if formulas else 'FORMATTED_VALUE'
         result = self._execute(
-            lambda: self._values().get(spreadsheetId=self.spreadsheet_id, range=_quote(tab)),
+            lambda: self._values().get(spreadsheetId=self.spreadsheet_id, range=_quote(tab),
+                                       valueRenderOption=render),
             f'「{tab}」の読み込み')
         return result.get('values', [])
 
@@ -131,13 +155,13 @@ class SheetsRepo:
             lambda: self._values().append(
                 spreadsheetId=self.spreadsheet_id, range=f'{_quote(tab)}!A1',
                 valueInputOption='RAW', insertDataOption='INSERT_ROWS', body={'values': rows}),
-            f'「{tab}」への追記')
+            f'「{tab}」への追記', retry=False)
 
     # ------------------------------------------------------------
     # 「リスト」
     # ------------------------------------------------------------
-    def _read_list(self) -> tuple[list[list], dict[str, int]]:
-        values = self._get_values(self.sheet_name)
+    def _read_list(self, formulas: bool = False) -> tuple[list[list], dict[str, int]]:
+        values = self._get_values(self.sheet_name, formulas)
         header = [str(v).strip() for v in values[0]] if values else []
         missing = [name for name in LIST_REQUIRED_COLUMNS if name not in header]
         if missing:
@@ -158,7 +182,7 @@ class SheetsRepo:
                 item_code=_cell(row, col['ItemCode']).strip(),
                 item_name=item_name,
                 clean_name=clean_name,
-                series_key=name_cleaner.series_key(clean_name),
+                series_key=name_cleaner.book_series_key(item_name),
                 collection_name=_cell(row, col['CollectionName']).strip(),
             ))
         return rows
@@ -168,13 +192,14 @@ class SheetsRepo:
         """
         CollectionName の空欄セルに書き込む
         書き込み直前にシートを読み直し、まだ空欄で ItemCode が判定時と同じ行だけを書き込む
+        （表示が空でも数式が入っているセルは空欄とみなさない）
 
         Returns:
             (書き込んだ判定, 書き込まなかった判定と理由)
         """
         if not decisions:
             return [], []
-        values, col = self._read_list()
+        values, col = self._read_list(formulas=True)
         if any(col[name] != self._list_col.get(name) for name in ('ItemCode', 'CollectionName')):
             raise SheetsError(f'「{self.sheet_name}」の列の並びが読み込み時から変わったため、書き込みを中止しました')
 
@@ -204,7 +229,10 @@ class SheetsRepo:
     # 「仕分けルール」
     # ------------------------------------------------------------
     def load_rules(self, create_if_missing: bool) -> list[Rule]:
-        """ルール辞書を読み込む。タブがないときは、create_if_missing なら作る（どちらの場合も空の辞書を返す）"""
+        """
+        ルール辞書を読み込む。タブがないときは、create_if_missing なら作る（どちらの場合も空の辞書を返す）
+        種類が不明・キーが空など使えない行も、rule_id の採番のため enabled=False として返す（シートは変えない）
+        """
         if self.rules_sheet_name not in self._tab_titles():
             if create_if_missing:
                 self._ensure_tab(self.rules_sheet_name, RULE_HEADER)
@@ -226,30 +254,46 @@ class SheetsRepo:
 
         rules = []
         for row_number, row in enumerate(values[1:], start=2):
-            rule_type = _cell(row, col['rule_type']).strip()
+            if not any(str(value).strip() for value in row):
+                continue  # 空行
+            rule_type = _cell(row, col['rule_type']).strip().lower()
             key = _cell(row, col['key']).strip()
+            enabled = parse_enabled(_cell(row, col['enabled']))
             if rule_type not in RULE_TYPES or not key:
-                continue  # 空行や書きかけの行
-            rule_id = _cell(row, col['rule_id']).strip()
-            self._rule_rows.setdefault(rule_id, row_number)
+                logger.warning('「%s」の%d行目は種類（%s）かキーが正しくないため使いません',
+                               self.rules_sheet_name, row_number, rule_type or '空')
+                enabled = False
+            elif enabled is None:
+                logger.warning('「%s」の%d行目の enabled（%s）が TRUE/FALSE ではないため、無効として扱います',
+                               self.rules_sheet_name, row_number, _cell(row, col['enabled']))
             rules.append(Rule(
-                rule_id=rule_id,
+                rule_id=_cell(row, col['rule_id']).strip(),
                 rule_type=rule_type,
                 key=key,
                 collection_name=_cell(row, col['collection_name']).strip(),
-                enabled=_cell(row, col['enabled']).strip().upper() == 'TRUE',
+                enabled=bool(enabled),
                 source=_cell(row, col['source']).strip(),
                 created_at=_cell(row, col['created_at']).strip(),
                 note=_cell(row, col['note']),
+                row_number=row_number,
             ))
         return rules
 
     def disable_rules(self, rules: list[Rule]):
-        """無効にしたルールの enabled と note を書き換える"""
+        """無効にしたルールの enabled と note を、読み込んだときの行に書き換える"""
+        values = self._get_values(self.rules_sheet_name)
+        header = [str(v).strip() for v in values[0]] if values else []
+        if header != self._rule_header:
+            raise SheetsError(f'「{self.rules_sheet_name}」の列が読み込み時から変わったため、無効化を書き込みませんでした')
+        id_col, key_col = header.index('rule_id'), header.index('key')
         data = []
         for rule in rules:
-            row_number = self._rule_rows.get(rule.rule_id)
-            if row_number is None:
+            row_number = rule.row_number
+            row = values[row_number - 1] if 0 < row_number <= len(values) else []
+            # 読み込み後に人が行を並べ替え・削除していたら、別の行を書き換えないよう飛ばす
+            if _cell(row, id_col).strip() != rule.rule_id or _cell(row, key_col).strip() != rule.key:
+                logger.warning('ルール %s（%s）の行が見つからないため、無効化をシートに書き込みませんでした',
+                               rule.rule_id or '（rule_idなし）', rule.key)
                 continue
             for name, value in (('enabled', _bool_text(False)), ('note', rule.note)):
                 column = column_letter(self._rule_header.index(name))

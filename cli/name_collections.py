@@ -16,8 +16,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from collection_naming import line_notifier, service
-from collection_naming.config import Settings, load_settings
-from collection_naming.models import STATUS_FAILED
+from collection_naming.config import Settings, apply_env, load_settings
+from collection_naming.models import STATUS_FAILED, RunSummary
 from repository.sheets_repo import SheetsRepo
 
 LOCK_STALE_SEC = 2 * 60 * 60  # これより古いロックは、異常終了の残りとみなして無視する
@@ -64,6 +64,20 @@ def _test_notify(settings: Settings) -> int:
     return 1
 
 
+def _config_error(error: Exception, notify: bool) -> int:
+    """config.yaml が読めなかったことをログに残し、無人実行でも気づけるようLINEにも送る"""
+    settings = apply_env(Settings())
+    _setup_logging(settings.logs_dir)
+    reason = f'設定を読み込めません: {error}'
+    logger.error(reason)
+    if notify:
+        summary = RunSummary(run_at=service.now_jst(), status=STATUS_FAILED, status_reason=reason)
+        ok, send_error = line_notifier.send(line_notifier.build_message(summary), settings)
+        if not ok:
+            logger.warning('LINE通知を送れませんでした: %s', send_error)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='楽天ROOM コレクション名 自動付与')
     parser.add_argument('--seed', action='store_true', help='既存データから辞書を作る（導入時に一度だけ）')
@@ -75,8 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = load_settings()
     except Exception as e:
-        print(f'設定を読み込めません: {e}', file=sys.stderr)
-        return 1
+        return _config_error(e, notify=not (args.no_notify or args.seed))
     _setup_logging(settings.logs_dir)
 
     if args.test_notify:

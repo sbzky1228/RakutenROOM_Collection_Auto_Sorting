@@ -102,9 +102,23 @@ def relative_path(summary: RunSummary) -> str:
     return f"reports/{summary.run_at.strftime('%Y%m%d_%H%M')}.md"
 
 
+def assign_path(summary: RunSummary, base_dir: Path) -> str:
+    """
+    レポートの出力先を決めて summary.report_path に入れる
+    同じ分に2回実行したときは、前のレポートを上書きしないよう _2、_3… を付ける
+    """
+    base = relative_path(summary)
+    path, number = base, 2
+    while (base_dir / path).exists():
+        path = base.replace('.md', f'_{number}.md')
+        number += 1
+    summary.report_path = path
+    return path
+
+
 def write(summary: RunSummary, base_dir: Path, review_confidence: float) -> Path:
-    """reports/YYYYMMDD_HHMM.md に出力する"""
-    path = base_dir / relative_path(summary)
+    """summary.report_path（未設定なら reports/YYYYMMDD_HHMM.md）に出力する"""
+    path = base_dir / (summary.report_path or relative_path(summary))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(build(summary, review_confidence), encoding='utf-8')
     return path
